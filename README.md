@@ -15,6 +15,31 @@ This repo is built around a simple idea: keep the Pi useful, predictable, and lo
 | [`malware-scanning/install-br-lite-malware-scan.sh`](malware-scanning/install-br-lite-malware-scan.sh) | Installs a lightweight YARA + Linux Malware Detect scanner with a systemd timer. |
 | [`malware-scanning/uninstall-br-lite-malware-scan.sh`](malware-scanning/uninstall-br-lite-malware-scan.sh) | Removes the lightweight scanner, timer, logs, aliases, and optional leftovers. |
 | [`scripts/rename-usb-nics-on-pi.sh`](scripts/rename-usb-nics-on-pi.sh) | Pins USB Ethernet adapters to stable names by MAC address so they survive reboot ordering changes. |
+| [`scripts/rocky-10.3-pi-prep-sd.sh`](scripts/rocky-10.3-pi-prep-sd.sh) | Prepares a Rocky Linux 10.3 Pi SD card on a Fedora computer. |
+| [`scripts/almalinux-10.3-pi-prep-sd.sh`](scripts/almalinux-10.3-pi-prep-sd.sh) | Prepares an AlmaLinux 10.3 Pi SD card on a Fedora computer. |
+
+---
+
+# Prepare a Rocky or AlmaLinux Pi SD Card
+
+Run these scripts on a Fedora computer against the Linux root partition of a freshly flashed **10.3 aarch64** image. They prompt for a username and password, create or update that account, and add it to the `wheel` group for sudo. Usernames must start with a lowercase letter or underscore and contain only lowercase letters, digits, underscores, or hyphens (up to 31 characters). Existing accounts must have a login shell and UID 1000 or higher (excluding UID 65534); `root` and `almalinux` are reserved. AlmaLinux's factory `almalinux` account is blocked from SSH by its script.
+
+Identify the card and its Linux root partition carefully (for AlmaLinux, do not select the CIDATA partition):
+
+```bash
+lsblk -p -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS
+```
+
+Replace `/dev/SD_ROOT_PARTITION` with the actual partition path. Run the command for your image:
+
+```bash
+sudo bash scripts/rocky-10.3-pi-prep-sd.sh /dev/SD_ROOT_PARTITION
+sudo bash scripts/almalinux-10.3-pi-prep-sd.sh /dev/SD_ROOT_PARTITION
+```
+
+Add `--password-ssh` to the selected command only if you want to enable SSH password authentication for the selected user. The scripts stage configuration on the card; on first boot a service on the Pi completes SSH setup, including installing missing packages, generating host keys, and enabling SSH. That service needs network access if packages are missing. Eject all card partitions before removing it.
+
+The original fixed-username Rocky script completed SD preparation on one card. These public, username-selectable versions, Rocky first-boot SSH, and AlmaLinux card preparation have not yet been tested end to end. Fedora may print SELinux regex-version warnings while reading the image's policy; check the script's final output for completion.
 
 ---
 
