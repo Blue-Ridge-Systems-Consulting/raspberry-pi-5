@@ -9,15 +9,33 @@ umask 077
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    printf 'Usage: sudo bash %s /dev/SD_ROOT_PARTITION [--password-ssh]\n' "${0##*/}"
-    printf 'Use lsblk -p -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS to identify the Linux rootfs partition, not CIDATA.\n'
-    printf 'Use --password-ssh to allow SSH password authentication for the selected user only.\n'
+    printf 'Usage: sudo bash %s [ /dev/SD_ROOT_PARTITION [--password-ssh] ]\n' "${0##*/}"
+    printf 'With no arguments, detect one removable AlmaLinux Pi card and enable password SSH for the selected user only.\n'
+    printf 'With an explicit partition, add --password-ssh to request password SSH for the selected user.\n'
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage; exit 0; fi
-(( $# == 1 || $# == 2 )) || { usage >&2; exit 2; }
+(( $# <= 2 )) || { usage >&2; exit 2; }
 [[ -z ${2:-} || $2 == --password-ssh ]] || { usage >&2; exit 2; }
 (( EUID == 0 )) || die "Run on Fedora using sudo."
+
+if (( $# == 0 )); then
+    candidates=$(lsblk -nrpo NAME,PKNAME,TYPE,RM,FSTYPE,LABEL |
+        awk '$3=="part" && $4=="1" {
+            if ($5=="vfat" && $6=="CIDATA") boot[$2]=1
+            if ($5=="ext4" && $6=="_/") parent[$1]=$2
+        } END {
+            for (part in parent) if (boot[parent[part]]) print part
+        }') ||
+        die "Could not inspect removable drives."
+    [[ -n $candidates ]] || die "No removable AlmaLinux Pi card found. Insert the flashed card and retry."
+    if [[ $candidates == *$'\n'* ]]; then
+        printf 'Matching partitions:\n%s\n' "$candidates" >&2
+        die "Multiple cards found. Leave only the intended card connected and retry."
+    fi
+    set -- "$candidates" --password-ssh
+    printf 'Detected %s. Requesting password SSH for the selected user only.\n' "$1"
+fi
 [[ -t 0 ]] || die "Run directly in a terminal so you can enter the password."
 
 part=$(realpath -e -- "$1") || die "Device not found: $1"
@@ -114,17 +132,21 @@ fi
 
 contexts=$root/etc/selinux/targeted/contexts/files/file_contexts
 policy=
-if [[ -r $contexts ]]; then
-    command -v setfiles >/dev/null ||
-        die "Install policycoreutils on Fedora first (sudo dnf install policycoreutils)."
-    policy=$(find "$root/etc/selinux/targeted/policy" -maxdepth 1 -type f -name 'policy.[0-9]*' -print | sort -V | tail -n 1)
-    [[ -n $policy && -r $policy ]] || die "The image's compiled SELinux policy is missing."
+collect_account_paths() {
+    local name file
     account_paths=()
     for name in passwd shadow group gshadow subuid subgid; do
         for file in "$root/etc/$name" "$root/etc/$name-"; do
             if [[ -e $file && ! -L $file ]]; then account_paths+=("$file"); fi
         done
     done
+}
+if [[ -r $contexts ]]; then
+    command -v setfiles >/dev/null ||
+        die "Install policycoreutils on Fedora first (sudo dnf install policycoreutils)."
+    policy=$(find "$root/etc/selinux/targeted/policy" -maxdepth 1 -type f -name 'policy.[0-9]*' -print | sort -V | tail -n 1)
+    [[ -n $policy && -r $policy ]] || die "The image's compiled SELinux policy is missing."
+    collect_account_paths
     setfiles -n -c "$policy" -r "$root" "$contexts" "${account_paths[@]}" ||
         die "Could not validate the image's SELinux policy."
 else
@@ -168,6 +190,11 @@ if [[ -n $existing ]]; then
     usermod --prefix "$root" --append --groups wheel "$username"
 else
     useradd --prefix "$root" --create-home --shell /bin/bash --groups wheel "$username"
+fi
+# Account tools can replace files with new inodes before chpasswd runs.
+if [[ -n $policy ]]; then
+    collect_account_paths
+    setfiles -F -c "$policy" -r "$root" "$contexts" "${account_paths[@]}"
 fi
 printf '%s:%s\n' "$username" "$hash" | chpasswd --prefix "$root" --encrypted
 [[ $(awk -F: -v user="$username" '$1==user {print $2}' "$root/etc/shadow") == "$hash" ]] ||
@@ -281,11 +308,8 @@ systemctl --root="$root" is-enabled --quiet "$unit"
 
 if [[ -r $contexts ]]; then
     label_paths=("$label_ssh" "$root$helper" "$unit_path" "$root/etc/systemd/system/multi-user.target.wants/$unit")
-    for name in passwd shadow group gshadow subuid subgid; do
-        for file in "$root/etc/$name" "$root/etc/$name-"; do
-            if [[ -e $file ]]; then label_paths+=("$file"); fi
-        done
-    done
+    collect_account_paths
+    label_paths+=("${account_paths[@]}")
     if [[ -z $existing ]]; then label_paths+=("$root/home/$username"); fi
     setfiles -F -c "$policy" -r "$root" "$contexts" "${label_paths[@]}"
 fi
@@ -299,10 +323,35 @@ if [[ ${2:-} == --password-ssh ]]; then
 else
     printf 'No SSH password override for %s was installed.\n' "$username"
 fi
-if (( own_mount )); then
-    umount -- "$root" || die "Could not unmount. Do not remove the card yet."
+
+# Unmount only the CIDATA sibling of the selected root, never a host boot volume.
+unmount_card() {
+    local disk layout boot_dev boot_path
+    local -a boot_devices boot_mounts
+    disk=$(lsblk -dnro PKNAME -- "$part") || die "Could not identify the card."
+    [[ -n $disk ]] || die "Missing parent disk for $part."
+    layout=$(lsblk -nro TYPE,MAJ:MIN,FSTYPE,LABEL -- "/dev/$disk") ||
+        die "Could not inspect the card partitions."
+    mapfile -t boot_devices < <(awk '$1=="part" && $3=="vfat" && $4=="CIDATA" {print $2}' <<< "$layout")
+    (( ${#boot_devices[@]} <= 1 )) || die "Multiple CIDATA partitions. Unmount the card manually."
+    if (( ${#boot_devices[@]} )); then
+        boot_dev=${boot_devices[0]}
+        mapfile -t boot_mounts < <(awk -v dev="$boot_dev" '$3==dev {print $5}' /proc/self/mountinfo)
+        (( ${#boot_mounts[@]} <= 1 )) || die "Multiple CIDATA mounts. Unmount the card manually."
+        if (( ${#boot_mounts[@]} )); then
+            printf -v boot_path '%b' "${boot_mounts[0]}"
+            [[ $boot_path == /run/media/*/CIDATA || $boot_path == /media/*/CIDATA ]] ||
+                die "Unexpected CIDATA mount at $boot_path. Unmount the card manually."
+            [[ $(findmnt -nro MAJ:MIN -M "$boot_path") == "$boot_dev" ]] ||
+                die "CIDATA mount changed. Do not remove the card yet."
+            umount -- "$boot_path" || die "Could not unmount $boot_path. Do not remove the card yet."
+        fi
+    fi
+    [[ $(findmnt -nro MAJ:MIN -M "$root") == "$devno" ]] ||
+        die "Root mount changed. Do not remove the card yet."
+    umount -- "$root" || die "Could not unmount $root. Do not remove the card yet."
     own_mount=0
-    printf 'The root partition is unmounted. Eject any other card partitions before removing it.\n'
-else
-    printf 'Fedora had mounted the partition already. Eject the card before removing it.\n'
-fi
+    restore_opts=
+    printf 'The SD card filesystems are unmounted.\n'
+}
+unmount_card
