@@ -188,47 +188,55 @@ This is useful when a Raspberry Pi has multiple USB Ethernet dongles and the ker
 
 The fix: pin each USB NIC to a stable name such as `usb-lan-a`, `exit-node-a`, or `private-lan`.
 
-## Find MAC Addresses
+## Inspect and name adapters
+
+On Rocky Linux 10.3, AlmaLinux 10.3 or Fedora, use Bash, Python 3.9+, iproute,
+sysfs and systemd with `udevadm verify`. Install `nmcli` and `virsh` for
+NetworkManager and system libvirt inspection. Run from a local console.
 
 ```bash
-ip -br link
+sudo ./scripts/rename-usb-nics-on-pi.sh --list
+sudo ./scripts/rename-usb-nics-on-pi.sh
 ```
 
-Example output:
+The menu shows the current interface, permanent MAC when available, manufacturer
+and model. Enter a name for each available adapter or press Enter to skip it.
+Review the complete rules and enter **y** to install. Use short, unique names
+like `usb-lan-a`. Avoid names the kernel may assign to another interface.
 
-```text
-end0    UP  2c:cf:67:aa:bb:cc
-enu1c2  UP  a0:ce:c8:11:22:33
-eth2    UP  a0:ce:c8:44:55:66
-```
-
-## Dry Run
+For an explicit mapping, substitute the MAC from the inventory. Preview first.
+The second command installs immediately.
 
 ```bash
-sudo ./scripts/rename-usb-nics-on-pi.sh --dry-run \
-  usb-lan-a=a0:ce:c8:11:22:33 \
-  usb-lan-b=a0:ce:c8:44:55:66
+sudo ./scripts/rename-usb-nics-on-pi.sh --dry-run usb-lan-a=02:11:22:33:44:55
+sudo ./scripts/rename-usb-nics-on-pi.sh usb-lan-a=02:11:22:33:44:55
 ```
 
-## Apply
+Mappings are merged by MAC. The script refuses ambiguous assignments, unknown
+rule formats and changes to interfaces with IP addresses, routes, upper devices,
+active NetworkManager connections or detected running VM bindings. Even an
+IPv6 link-local address protects an adapter. Plan downtime and use a separate
+management path for an in-use adapter. No interface is brought down by the script.
+
+Review printed profile and VM references for names you plan to change.
+Missing tools produce warnings. Failed inspection commands stop the operation.
+Check custom networking, session libvirt and indirect network definitions separately.
+The script reloads udev rules only. After reviewing dependencies, reboot at a
+convenient time and verify the MAC-to-name mapping with `ip -br link`.
+
+## Roll back a naming change
 
 ```bash
-sudo ./scripts/rename-usb-nics-on-pi.sh \
-  usb-lan-a=a0:ce:c8:11:22:33 \
-  usb-lan-b=a0:ce:c8:44:55:66
+sudo ./scripts/rename-usb-nics-on-pi.sh --dry-run --rollback
+sudo ./scripts/rename-usb-nics-on-pi.sh --rollback
 ```
 
-Then reboot:
-
-```bash
-sudo reboot
-```
-
-Verify after reboot:
-
-```bash
-ip -br link
-```
+The last configuration is stored beside the rules in
+`/etc/udev/rules.d/70-rename-usb-nics-on-pi.rules.bak`. An empty backup
+represents first installation. Rollback swaps the mappings with that backup,
+using USB-only rules even for legacy entries. The same interface protections
+apply. If reloading fails, the script attempts to restore the previous files
+and reload them. Resolve any reported errors before rebooting.
 
 ## Libvirt / Cockpit Note
 
