@@ -41,3 +41,15 @@ order and busy boot handling. Both scripts passed Bash syntax and ShellCheck
 at warning severity. Physical card preparation and first-boot SSH still need
 verification. Review the SSH default before merging. Reverting this change
 restores the previous scripts for future runs.
+
+## 2026-12-28 — Onboard Ethernet recovery
+
+NetworkManager's server defaults can suppress automatic wired profiles after
+an update. Both preparation scripts now stage a persistent DHCP profile for
+`end0` offline. The repair-only path bypasses account and SSH setup. Existing
+wired profiles take precedence. To reverse a new profile, remove only the
+newly created `rocky-onboard.nmconnection` or `almalinux-onboard.nmconnection`
+from the card's `/etc/NetworkManager/system-connections/` while offline.
+
+Validation covers automatic selection, repeat runs and existing static
+profiles. A physical boot and DHCP lease renewal remain unverified.

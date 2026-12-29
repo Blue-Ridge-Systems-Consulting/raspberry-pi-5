@@ -9,11 +9,19 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     printf 'Usage: sudo bash %s [ /dev/SD_ROOT_PARTITION [--password-ssh] ]\n' "${0##*/}"
+    printf 'Normal setup also configures persistent onboard DHCP (end0).\n'
+    printf 'For DHCP repair only: sudo bash %s --dhcp-only [ /dev/SD_ROOT_PARTITION ]\n' "${0##*/}"
     printf 'With no arguments, detect one removable RPIROOT partition and enable password SSH for the selected user only.\n'
     printf 'With an explicit partition, add --password-ssh to request password SSH for the selected user.\n'
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage; exit 0; fi
+dhcp_only=0
+if [[ ${1:-} == --dhcp-only ]]; then
+    dhcp_only=1
+    shift
+    (( $# <= 1 )) || { usage >&2; exit 2; }
+fi
 (( $# <= 2 )) || { usage >&2; exit 2; }
 [[ -z ${2:-} || $2 == --password-ssh ]] || { usage >&2; exit 2; }
 (( EUID == 0 )) || die "Run on Fedora using sudo."
@@ -27,11 +35,16 @@ if (( $# == 0 )); then
         printf 'Matching partitions:\n%s\n' "$candidates" >&2
         die "Multiple cards found. Leave only the intended card connected and retry."
     fi
-    set -- "$candidates" --password-ssh
-    printf 'Detected %s. Requesting password SSH for the selected user only.\n' "$1"
+    if (( dhcp_only )); then
+        set -- "$candidates"
+        printf 'Detected %s. Repairing onboard DHCP only.\n' "$1"
+    else
+        set -- "$candidates" --password-ssh
+        printf 'Detected %s. Requesting password SSH for the selected user only.\n' "$1"
+    fi
 fi
 
-[[ -t 0 ]] || die "Run directly in a terminal so you can enter the password."
+(( dhcp_only )) || [[ -t 0 ]] || die "Run directly in a terminal so you can enter the password."
 
 part=$(realpath -e -- "$1") || die "Device not found: $1"
 [[ -b $part ]] || die "$part is not a block device."
@@ -97,6 +110,130 @@ release=$root/usr/lib/os-release
 # AArch64 ELF machine number 183, stored little-endian.
 read -r machine_lo machine_hi < <(od -An -t u1 -j 18 -N 2 -- "$root/usr/bin/bash")
 [[ $machine_lo == 183 && $machine_hi == 0 ]] || die "This is not a Rocky aarch64 image."
+
+make_writable() {
+    [[ $(findmnt -nro MAJ:MIN -M "$root") == "$devno" ]] || die "Root mount changed."
+    case ",$original_opts," in
+        *,ro,*)
+            rw_opts=$(printf '%s' "$original_opts" | sed -E 's/(^|,)ro(,|$)/\1rw\2/')
+            if ! mount -o "remount,$rw_opts" -- "$part" "$root"; then
+                die "Could not mount the card read/write. Check the lock tab or filesystem before retrying."
+            fi
+            if (( ! own_mount )); then restore_opts=$original_opts; fi
+            ;;
+    esac
+    [[ ,$(findmnt -nro OPTIONS -M "$root"), == *,rw,* ]] || die "The partition is not mounted read/write."
+}
+
+# Unmount only the EFI sibling of the selected root, never a host boot volume.
+unmount_card() {
+    local disk layout efi_dev efi_path
+    local -a efi_devices efi_mounts
+    disk=$(lsblk -dnro PKNAME -- "$part") || die "Could not identify the card."
+    [[ -n $disk ]] || die "Missing parent disk for $part."
+    layout=$(lsblk -nro TYPE,MAJ:MIN,FSTYPE,LABEL -- "/dev/$disk") ||
+        die "Could not inspect the card partitions."
+    mapfile -t efi_devices < <(awk '$1=="part" && $3=="vfat" && $4=="EFI" {print $2}' <<< "$layout")
+    (( ${#efi_devices[@]} <= 1 )) || die "Multiple EFI partitions. Unmount the card manually."
+    if (( ${#efi_devices[@]} )); then
+        efi_dev=${efi_devices[0]}
+        mapfile -t efi_mounts < <(awk -v dev="$efi_dev" '$3==dev {print $5}' /proc/self/mountinfo)
+        (( ${#efi_mounts[@]} <= 1 )) || die "Multiple EFI mounts. Unmount the card manually."
+        if (( ${#efi_mounts[@]} )); then
+            printf -v efi_path '%b' "${efi_mounts[0]}"
+            [[ $efi_path == /run/media/*/EFI || $efi_path == /media/*/EFI ]] ||
+                die "Unexpected EFI mount at $efi_path. Unmount the card manually."
+            [[ $(findmnt -nro MAJ:MIN -M "$efi_path") == "$efi_dev" ]] ||
+                die "EFI mount changed. Do not remove the card yet."
+            umount -- "$efi_path" || die "Could not unmount $efi_path. Do not remove the card yet."
+        fi
+    fi
+    [[ $(findmnt -nro MAJ:MIN -M "$root") == "$devno" ]] ||
+        die "Root mount changed. Do not remove the card yet."
+    umount -- "$root" || die "Could not unmount $root. Do not remove the card yet."
+    own_mount=0
+    restore_opts=
+    printf 'The SD card filesystems are unmounted.\n'
+}
+
+configure_dhcp() {
+    # An explicit profile survives NetworkManager-config-server's no-auto-default=*.
+    python3 -I - "$root" "$dhcp_only" <<'PY'
+import configparser
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+repair = sys.argv[2] == '1'
+directory = root / 'etc/NetworkManager/system-connections'
+target = directory / 'rocky-onboard.nmconnection'
+
+
+def preserve(reason):
+    print(reason + ' Preserving the existing network configuration.', file=sys.stderr)
+    sys.exit(1 if repair else 0)
+
+
+def inspect_profiles():
+    for base in (directory, root / 'usr/lib/NetworkManager/system-connections'):
+        if base.resolve() != base:
+            sys.exit('Unexpected NetworkManager directory symlink.')
+        if not base.exists():
+            continue
+        for path in base.iterdir():
+            if path.is_symlink() or not path.is_file():
+                preserve('Unexpected connection file.')
+            if path.name.startswith('.') or path.name.endswith('~'):
+                continue
+            cfg = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cfg.read_string(path.read_text())
+                conn = cfg['connection']
+                kind = conn['type']
+            except (ValueError, configparser.Error, KeyError):
+                preserve('Could not classify a saved connection.')
+            iface = conn.get('interface-name', '')
+            if iface == 'end0' or path == target or (not iface and kind in ('ethernet', '802-3-ethernet')):
+                if (iface == 'end0' and kind in ('ethernet', '802-3-ethernet')
+                        and conn.getboolean('autoconnect', fallback=True)
+                        and cfg.get('ipv4', 'method', fallback='') == 'auto'
+                        and not conn.get('controller') and not conn.get('master')):
+                    print('An automatic end0 DHCP profile already exists. Keeping it.')
+                    sys.exit(0)
+                preserve('A saved connection may already control end0.')
+
+
+inspect_profiles()
+if not directory.is_dir():
+    sys.exit('Missing NetworkManager system-connections directory.')
+data = subprocess.check_output([
+    'nmcli', '--offline', 'connection', 'add', 'type', 'ethernet',
+    'ifname', 'end0', 'con-name', 'rocky-onboard', 'connection.autoconnect', 'yes',
+    'ipv4.method', 'auto', 'ipv6.method', 'auto'])
+with tempfile.TemporaryDirectory(dir=directory) as staging:
+    pending = Path(staging) / target.name
+    pending.write_bytes(data)
+    pending.chmod(0o600)
+    if os.geteuid() != 0:
+        sys.exit('Root ownership required.')
+    subprocess.run(['chcon', '--reference=' + str(directory), str(pending)], check=True)
+    if b':NetworkManager_etc_rw_t:' not in os.getxattr(pending, 'security.selinux'):
+        sys.exit('Unexpected SELinux label for NetworkManager profiles.')
+    os.link(pending, target)
+print('Installed persistent DHCP for onboard Ethernet (end0).')
+PY
+}
+
+if (( dhcp_only )); then
+    make_writable
+    configure_dhcp
+    sync -f "$root"
+    unmount_card
+    exit 0
+fi
 
 for file in passwd group shadow gshadow; do
     [[ -f $root/etc/$file && ! -L $root/etc/$file ]] || die "Missing or unexpected /etc/$file."
@@ -164,16 +301,8 @@ hash=$(printf '%s\n' "$pass" | openssl passwd -6 -stdin)
 unset pass confirm
 [[ $hash == '$6$'* ]] || die "Could not hash the password."
 
-case ",$original_opts," in
-    *,ro,*)
-        rw_opts=$(printf '%s' "$original_opts" | sed -E 's/(^|,)ro(,|$)/\1rw\2/')
-        if ! mount -o "remount,$rw_opts" -- "$part" "$root"; then
-            die "Could not mount the card read/write. Check the lock tab or filesystem before retrying."
-        fi
-        if (( ! own_mount )); then restore_opts=$original_opts; fi
-        ;;
-esac
-[[ ,$(findmnt -nro OPTIONS -M "$root"), == *,rw,* ]] || die "The partition is not mounted read/write."
+make_writable
+configure_dhcp
 
 if [[ -n $policy ]]; then
     setfiles -F -c "$policy" -r "$root" "$contexts" "${account_paths[@]}" ||
@@ -306,34 +435,4 @@ else
     printf 'The image\047s existing SSH authentication policy is unchanged.\n'
 fi
 
-# Unmount only the EFI sibling of the selected root, never a host boot volume.
-unmount_card() {
-    local disk layout efi_dev efi_path
-    local -a efi_devices efi_mounts
-    disk=$(lsblk -dnro PKNAME -- "$part") || die "Could not identify the card."
-    [[ -n $disk ]] || die "Missing parent disk for $part."
-    layout=$(lsblk -nro TYPE,MAJ:MIN,FSTYPE,LABEL -- "/dev/$disk") ||
-        die "Could not inspect the card partitions."
-    mapfile -t efi_devices < <(awk '$1=="part" && $3=="vfat" && $4=="EFI" {print $2}' <<< "$layout")
-    (( ${#efi_devices[@]} <= 1 )) || die "Multiple EFI partitions. Unmount the card manually."
-    if (( ${#efi_devices[@]} )); then
-        efi_dev=${efi_devices[0]}
-        mapfile -t efi_mounts < <(awk -v dev="$efi_dev" '$3==dev {print $5}' /proc/self/mountinfo)
-        (( ${#efi_mounts[@]} <= 1 )) || die "Multiple EFI mounts. Unmount the card manually."
-        if (( ${#efi_mounts[@]} )); then
-            printf -v efi_path '%b' "${efi_mounts[0]}"
-            [[ $efi_path == /run/media/*/EFI || $efi_path == /media/*/EFI ]] ||
-                die "Unexpected EFI mount at $efi_path. Unmount the card manually."
-            [[ $(findmnt -nro MAJ:MIN -M "$efi_path") == "$efi_dev" ]] ||
-                die "EFI mount changed. Do not remove the card yet."
-            umount -- "$efi_path" || die "Could not unmount $efi_path. Do not remove the card yet."
-        fi
-    fi
-    [[ $(findmnt -nro MAJ:MIN -M "$root") == "$devno" ]] ||
-        die "Root mount changed. Do not remove the card yet."
-    umount -- "$root" || die "Could not unmount $root. Do not remove the card yet."
-    own_mount=0
-    restore_opts=
-    printf 'The SD card filesystems are unmounted.\n'
-}
 unmount_card
