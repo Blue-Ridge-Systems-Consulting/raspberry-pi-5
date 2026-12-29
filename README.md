@@ -39,6 +39,21 @@ Wait for the unmount confirmation before removing the card. If unmounting fails,
 
 The scripts stage configuration on the card; on first boot a service on the Pi completes SSH setup, including installing missing packages, generating host keys, and enabling SSH. That service needs network access if packages are missing.
 
+### Restore Raspberry Pi onboard DHCP
+
+Normal SD preparation now includes persistent DHCP for `end0`. On Fedora,
+use Python 3, `nmcli --offline` and SELinux labeling tools. To repair an
+existing 10.3 card without changing accounts or SSH, run the matching command.
+
+```bash
+sudo bash scripts/rocky-10.3-pi-prep-sd.sh --dhcp-only
+sudo bash scripts/almalinux-10.3-pi-prep-sd.sh --dhcp-only
+```
+
+The scripts preserve existing connections and stop repair if a saved profile
+may conflict. Wait for the unmount confirmation before removing the card.
+Connect the onboard Ethernet port and check the router for its DHCP lease.
+
 The original fixed-username Rocky script completed SD preparation on one card. These public, username-selectable versions, Rocky first-boot SSH, and AlmaLinux card preparation have not yet been tested end to end. Fedora may print SELinux regex-version warnings while reading the image's policy; check the script's final output for completion.
 
 ---
